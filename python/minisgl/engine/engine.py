@@ -145,6 +145,7 @@ class Engine:
         Runs AFTER CUDA graph capture so M=1 decode is frozen in the graph.
         Warming up M>1 triggers cuBLAS autotuning for prefill shapes,
         eliminating ~9ms first-call overhead during benchmark.
+        Switch to cublasLt for prefill warmup (better for M>1 GEMM).
         """
         import torch.nn.functional as F
         rng_state = torch.cuda.get_rng_state(self.device)
