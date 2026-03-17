@@ -49,13 +49,16 @@ class Qwen3DecoderLayer(BaseOP):
         """Pre-transpose weights for torch.mm (10-11% faster than F.linear for M=1)."""
         self._o_proj_wt = self.self_attn.o_proj.weight.t().contiguous()
         self._down_proj_wt = self.mlp.down_proj.weight.t().contiguous()
+        # Pre-allocate o_proj output buffer for Triton kernel
+        N_h = self.self_attn.o_proj.weight.shape[0]
+        self._oproj_buf = torch.empty(N_h, device=self.self_attn.o_proj.weight.device,
+                                       dtype=self.self_attn.o_proj.weight.dtype)
 
     def _fused_forward(
         self, x: torch.Tensor, residual: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         from minisgl.kernel.triton.fused_norm_gemv import fused_norm_gemv
         from minisgl.kernel.triton.fused_norm_gemv_silu import fused_norm_gemv_silu
-
         # Lazily init transposed weights on first call
         if not hasattr(self, '_o_proj_wt'):
             self._init_transposed_weights()
@@ -111,7 +114,7 @@ class Qwen3Model(BaseOP):
                 self._zero_residual = torch.zeros(
                     1, self._hidden_size, dtype=x.dtype, device=x.device
                 )
-            self._zero_residual.fill_(0)
+            self._zero_residual.zero_()
             residual = self._zero_residual
         else:
             residual = None

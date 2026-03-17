@@ -98,12 +98,13 @@ def fused_norm_gemv_silu(
     if output is None:
         output = torch.empty(N, device=x.device, dtype=x.dtype)
 
-    BLOCK_N = 32
+    BLOCK_N = 16
     grid = ((N + BLOCK_N - 1) // BLOCK_N,)
 
     _fused_norm_gemv_silu_kernel[grid](
         x_flat, res_flat, norm_weight, gemv_weight, output,
         N=N, K=K, eps=eps,
         BLOCK_N=BLOCK_N,
+        num_warps=2,
     )
     return output

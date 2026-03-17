@@ -112,6 +112,15 @@ class FlashInferBackend(BaseAttnBackend):
         self.kv_head_local = div_even(self.config.num_kv_heads, tp_size, allow_replicate=True)
 
         self.cached_ones_cpu: torch.Tensor = torch.tensor([], dtype=torch.int32, pin_memory=True)
+
+        # Pre-allocated tensors for fast BS=1 decode metadata
+        CPU_KWARGS = {"device": "cpu", "dtype": torch.int32, "pin_memory": True}
+        self._decode_cu_seqlens_q_cpu = torch.arange(0, 2, **CPU_KWARGS)  # [0, 1]
+        self._decode_cu_seqlens_k_cpu = torch.zeros(2, **CPU_KWARGS)  # [0, seq_len]
+        self._decode_seq_len_cpu = torch.zeros(1, **CPU_KWARGS)
+        self._decode_ones_cpu = torch.ones(1, **CPU_KWARGS)
+        self._decode_cu_seqlens_q_gpu = self._decode_cu_seqlens_q_cpu.to(self.device)
+
         # for cuda graph
         self.capture_bs: List[int] = []
         self.max_graph_bs = 0
@@ -193,8 +202,32 @@ class FlashInferBackend(BaseAttnBackend):
 
     def prepare_metadata(self, batch: Batch) -> None:
         reqs = batch.padded_reqs
-
         padded_size = len(reqs)
+
+        # Fast path for BS=1 decode (avoid tensor allocation overhead)
+        if padded_size == 1 and batch.is_decode:
+            req = reqs[0]
+            seq_len = req.device_len
+            self._decode_cu_seqlens_k_cpu[1] = seq_len
+            self._decode_seq_len_cpu[0] = seq_len
+            page_table = get_global_ctx().page_table
+            batch.attn_metadata = FIMetadata(
+                cu_seqlens_q_cpu=self._decode_cu_seqlens_q_cpu,
+                cu_seqlens_k_cpu=self._decode_cu_seqlens_k_cpu,
+                cu_seqlens_q_gpu=self._decode_cu_seqlens_q_gpu,
+                indices=page_table[req.table_idx, :seq_len],
+                last_page_len_cpu=self._decode_ones_cpu,
+                num_qo_heads=self.qo_head_local,
+                num_kv_heads=self.kv_head_local,
+                head_dim=self.config.head_dim,
+                page_size=1,
+                pos_encoding_mode="NONE",
+                seq_lens_cpu=self._decode_seq_len_cpu,
+                dtype=self.kvcache.dtype,
+                wrapper=self.decode_wrappers,
+            )
+            return
+
         seqlens_q = [req.extend_len for req in reqs]
         seqlens_k = [req.device_len for req in reqs]
         cached_lens = [req.cached_len for req in reqs]

@@ -235,11 +235,24 @@ class Scheduler(SchedulerIOMixin):
         return forward_output
 
 
+## Pre-allocated pinned memory for BS=1 decode fast path
+_D1_POS_CPU = torch.empty(1, dtype=torch.int32, pin_memory=True)
+_D1_IMAP_CPU = torch.empty(1, dtype=torch.int64, pin_memory=True)
+_D1_WMAP_CPU = torch.empty(1, dtype=torch.int64, pin_memory=True)
+_D1_WLEN_CPU = torch.empty(1, dtype=torch.int64, pin_memory=True)
+
+
 def _make_positions(batch: Batch, device: torch.device) -> torch.Tensor:
-    needed_size = sum(r.extend_len for r in batch.padded_reqs)
+    padded_reqs = batch.padded_reqs
+    # Fast path for BS=1 decode (extend_len=1 for all reqs)
+    if len(padded_reqs) == 1 and padded_reqs[0].extend_len == 1:
+        _D1_POS_CPU[0] = padded_reqs[0].cached_len
+        return _D1_POS_CPU.to(device, non_blocking=True)
+
+    needed_size = sum(r.extend_len for r in padded_reqs)
     indices_host = torch.empty(needed_size, dtype=torch.int32, pin_memory=True)
     offset = 0
-    for req in batch.padded_reqs:
+    for req in padded_reqs:
         length = req.extend_len
         torch.arange(
             req.cached_len,
@@ -252,9 +265,15 @@ def _make_positions(batch: Batch, device: torch.device) -> torch.Tensor:
 
 
 def _make_input_tuple(batch: Batch, device: torch.device) -> Indice2D:
+    padded_reqs = batch.padded_reqs
+    # Fast path for BS=1 decode
+    if len(padded_reqs) == 1 and padded_reqs[0].extend_len == 1:
+        _D1_IMAP_CPU[0] = padded_reqs[0].table_idx
+        return _D1_IMAP_CPU.to(device, non_blocking=True), batch.positions.to(torch.int64)
+
     mapping_host = torch.empty(len(batch.positions), dtype=torch.int64, pin_memory=True)
     offset = 0
-    for req in batch.padded_reqs:
+    for req in padded_reqs:
         length = req.extend_len
         mapping_host[offset : offset + length].fill_(req.table_idx)
         offset += length
@@ -262,8 +281,15 @@ def _make_input_tuple(batch: Batch, device: torch.device) -> Indice2D:
 
 
 def _make_write_tuple(batch: Batch, device: torch.device) -> Indice2D:
-    mapping_list = [req.table_idx for req in batch.reqs]
+    reqs = batch.reqs
+    # Fast path for BS=1
+    if len(reqs) == 1:
+        _D1_WMAP_CPU[0] = reqs[0].table_idx
+        _D1_WLEN_CPU[0] = reqs[0].device_len if reqs[0].can_decode else -1
+        return _D1_WMAP_CPU.to(device, non_blocking=True), _D1_WLEN_CPU.to(device, non_blocking=True)
+
+    mapping_list = [req.table_idx for req in reqs]
     mapping_host = torch.tensor(mapping_list, dtype=torch.int64, pin_memory=True)
-    write_list = [(req.device_len if req.can_decode else -1) for req in batch.reqs]
+    write_list = [(req.device_len if req.can_decode else -1) for req in reqs]
     write_host = torch.tensor(write_list, dtype=torch.int64, pin_memory=True)
     return mapping_host.to(device, non_blocking=True), write_host.to(device, non_blocking=True)

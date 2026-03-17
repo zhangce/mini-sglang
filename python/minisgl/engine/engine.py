@@ -110,6 +110,79 @@ class Engine:
             dummy_req=self.dummy_req,
         )
 
+        # Pre-warm cuBLAS for prefill GEMM shapes and pre-compile Triton kernels
+        # This runs AFTER graph capture so M=1 decode is frozen in the graph
+        self._warmup_cublas_prefill(config.model_config)
+        self._warmup_triton_kernels()
+
+    def _warmup_triton_kernels(self) -> None:
+        """Pre-compile Triton kernels to avoid RNG state consumption during first real call."""
+        rng_state = torch.cuda.get_rng_state(self.device)
+        try:
+            from minisgl.kernel.triton.fused_norm_gemv import fused_norm_gemv
+            from minisgl.kernel.triton.fused_norm_gemv_silu import fused_norm_gemv_silu
+            K = 1024  # hidden_size
+            x = torch.randn(K, device=self.device, dtype=self.dtype)
+            res = torch.randn(K, device=self.device, dtype=self.dtype)
+            norm_w = torch.randn(K, device=self.device, dtype=self.dtype)
+            w_qkv = torch.randn(4096, K, device=self.device, dtype=self.dtype)
+            fused_norm_gemv(x, res, norm_w, w_qkv, eps=1e-6)
+            w_gateup = torch.randn(6144, K, device=self.device, dtype=self.dtype)
+            fused_norm_gemv_silu(x, res, norm_w, w_gateup, eps=1e-6)
+            torch.cuda.synchronize(self.device)
+            del x, res, norm_w, w_qkv, w_gateup
+        except Exception:
+            pass
+        torch.cuda.set_rng_state(rng_state, self.device)
+
+    def _warmup_cublas_prefill(self, model_config) -> None:
+        """Pre-warm cuBLAS on actual model weights for prefill GEMM shapes.
+
+        Runs AFTER CUDA graph capture so M=1 decode is frozen in the graph.
+        Warming up M>1 triggers cuBLAS autotuning for prefill shapes,
+        eliminating ~9ms first-call overhead during benchmark.
+        """
+        import torch.nn.functional as F
+        rng_state = torch.cuda.get_rng_state(self.device)
+        try:
+            model_inner = self.model.model if hasattr(self.model, 'model') else self.model
+            layers = model_inner.layers.op_list if hasattr(model_inner, 'layers') else []
+
+            warmup_ms = [4, 512, 960, 964, 1024]
+
+            for layer in layers:
+                qkv_w = layer.self_attn.qkv_proj.weight
+                o_w = layer.self_attn.o_proj.weight
+                gateup_w = layer.mlp.gate_up_proj.weight
+                down_w = layer.mlp.down_proj.weight
+
+                for M in warmup_ms:
+                    x_h = torch.randn(M, qkv_w.shape[1], device=self.device, dtype=self.dtype)
+                    x_a = torch.randn(M, o_w.shape[1], device=self.device, dtype=self.dtype)
+                    x_i = torch.randn(M, down_w.shape[1], device=self.device, dtype=self.dtype)
+                    for _ in range(3):
+                        F.linear(x_h, qkv_w)
+                        F.linear(x_a, o_w)
+                        F.linear(x_h, gateup_w)
+                        F.linear(x_i, down_w)
+                    del x_h, x_a, x_i
+
+            if hasattr(self.model, 'lm_head'):
+                lm_w = self.model.lm_head.weight if hasattr(self.model.lm_head, 'weight') else None
+                if lm_w is None and hasattr(self.model.lm_head, 'linear'):
+                    lm_w = self.model.lm_head.linear.weight
+                if lm_w is not None:
+                    for M in warmup_ms:
+                        x = torch.randn(M, model_config.hidden_size, device=self.device, dtype=self.dtype)
+                        for _ in range(3):
+                            F.linear(x, lm_w)
+                        del x
+
+            torch.cuda.synchronize(self.device)
+        except Exception as e:
+            logger.warning(f"cuBLAS prefill warmup failed: {e}")
+        torch.cuda.set_rng_state(rng_state, self.device)
+
     def _init_communication(self, config: EngineConfig) -> torch.distributed.ProcessGroup:
         if config.tp_info.size == 1 or config.use_pynccl:
             torch.distributed.init_process_group(

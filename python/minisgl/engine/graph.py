@@ -151,6 +151,13 @@ class GraphRunner:
                 pool = graph.pool()  # reuse cuda graph handle to reduce memory
             self.graph_map[bs] = graph
 
+        # Warmup graph replays to pre-warm GPU caches
+        for bs in self.graph_bs_list:
+            if bs in self.graph_map:
+                for _ in range(5):
+                    self.graph_map[bs].replay()
+        torch.cuda.synchronize(self.device)
+
         free_memory = get_free_memory(self.device)
         logger.info_rank0(f"Free GPU memory after capturing CUDA graphs: {mem_GB(free_memory)}")
 
