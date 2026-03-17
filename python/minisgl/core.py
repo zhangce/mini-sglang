@@ -40,6 +40,10 @@ class Req:
         self.device_len = len(self.input_ids)
         self.max_device_len = len(self.input_ids) + self.output_len
         assert 0 <= self.cached_len < self.device_len <= self.max_device_len
+        # Pre-allocate buffer for append_host to avoid O(n) torch.cat per step
+        self._ids_buf = torch.empty(self.max_device_len, dtype=self.input_ids.dtype)
+        self._ids_buf[:self.device_len] = self.input_ids
+        self.input_ids = self._ids_buf[:self.device_len]
 
     @property
     def remain_len(self) -> int:
@@ -54,7 +58,13 @@ class Req:
         self.device_len += 1
 
     def append_host(self, next_token: torch.Tensor) -> None:
-        self.input_ids = torch.cat([self.input_ids, next_token])
+        # Use pre-allocated buffer to avoid O(n) tensor copy per step
+        idx = len(self.input_ids)
+        if hasattr(self, '_ids_buf') and idx < len(self._ids_buf):
+            self._ids_buf[idx] = next_token[0]
+            self.input_ids = self._ids_buf[:idx + 1]
+        else:
+            self.input_ids = torch.cat([self.input_ids, next_token])
 
     @property
     def can_decode(self) -> bool:

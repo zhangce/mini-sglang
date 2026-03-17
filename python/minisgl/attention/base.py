@@ -18,7 +18,8 @@ class BaseAttnMetadata(ABC):
 class BaseAttnBackend(ABC):
     @abstractmethod
     def forward(
-        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, layer_id: int, batch: Batch
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, layer_id: int, batch: Batch,
+        skip_kv_store: bool = False,
     ) -> torch.Tensor: ...
 
     @abstractmethod
@@ -44,10 +45,11 @@ class HybridBackend(BaseAttnBackend):
         self.decode_backend = decode_backend
 
     def forward(
-        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, layer_id: int, batch: Batch
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, layer_id: int, batch: Batch,
+        skip_kv_store: bool = False,
     ) -> torch.Tensor:
         backend = self.prefill_backend if batch.is_prefill else self.decode_backend
-        return backend.forward(q, k, v, layer_id, batch)
+        return backend.forward(q, k, v, layer_id, batch, skip_kv_store=skip_kv_store)
 
     def prepare_metadata(self, batch: Batch) -> None:
         backend = self.prefill_backend if batch.is_prefill else self.decode_backend
@@ -56,8 +58,17 @@ class HybridBackend(BaseAttnBackend):
     def init_capture_graph(self, max_seq_len: int, bs_list: List[int]) -> None:
         self.decode_backend.init_capture_graph(max_seq_len, bs_list)
 
-    def prepare_for_capture(self, batch: Batch) -> None:
-        self.decode_backend.prepare_for_capture(batch)
+    def prepare_for_capture(self, batch: Batch, parity: int = 0) -> None:
+        self.decode_backend.prepare_for_capture(batch, parity=parity)
 
     def prepare_for_replay(self, batch: Batch) -> None:
         self.decode_backend.prepare_for_replay(batch)
+
+    def prepare_plan_double_buffered(self, batch: Batch, parity: int) -> None:
+        self.decode_backend.prepare_plan_double_buffered(batch, parity)
+
+    def get_graph_parity(self) -> int:
+        return self.decode_backend.get_graph_parity()
+
+    def advance_graph_parity(self) -> None:
+        self.decode_backend.advance_graph_parity()

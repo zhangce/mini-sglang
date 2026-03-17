@@ -119,6 +119,8 @@ class Scheduler(SchedulerIOMixin):
 
     @torch.inference_mode()
     def run_forever(self) -> NoReturn:
+        import gc
+        gc.disable()
         if ENV.DISABLE_OVERLAP_SCHEDULING:
             with self.engine_stream_ctx:
                 self.engine.stream.wait_stream(self.stream)
@@ -202,6 +204,9 @@ class Scheduler(SchedulerIOMixin):
         self.cache_manager.cache_req(req, finished=True)
 
     def _prepare_batch(self, batch: Batch) -> ForwardInput:
+        # Ultra-fast path for BS=1 decode: avoid H2D copies and advanced indexing
+        if batch.is_decode and batch.size == 1 and self.engine.graph_runner.can_use_cuda_graph(batch):
+            return self._prepare_batch_fast_decode(batch)
         self.engine.graph_runner.pad_batch(batch)
         self.cache_manager.allocate_paged(batch.reqs)
         batch.positions = _make_positions(batch, self.device)
@@ -209,11 +214,50 @@ class Scheduler(SchedulerIOMixin):
         write_mapping = _make_write_tuple(batch, self.device)
         batch.out_loc = self.engine.page_table[input_mapping]
         self.engine.attn_backend.prepare_metadata(batch)
+        # Double-buffered plan: do plan() on scheduler stream for decode
+        # to overlap with previous step's GPU graph execution.
+        # Uses separate workspace buffers per parity to avoid race conditions.
+        if self.engine.graph_runner.can_use_cuda_graph(batch):
+            self.engine.graph_runner.prepare_plan(batch)
+            batch._plan_done = True
         return ForwardInput(
             batch=batch,
             sample_args=self.engine.sampler.prepare(batch),
             input_tuple=input_mapping,
             write_tuple=write_mapping,
+        )
+
+    def _prepare_batch_fast_decode(self, batch: Batch) -> ForwardInput:
+        """Ultra-fast BS=1 decode path: scalar indexing, no H2D copies for indices."""
+        req = batch.reqs[0]
+        # pad_batch: for BS=1 with cuda_graph_bs=[1], already padded
+        self.engine.graph_runner.pad_batch(batch)
+        # allocate: single page
+        self.cache_manager.allocate_paged(batch.reqs)
+        # Use scalar Python ints for direct indexing (no GPU tensor creation)
+        table_idx = req.table_idx
+        position = req.cached_len
+        # positions: still need GPU tensor for copy_from in graph buffer
+        _D1_POS_CPU[0] = position
+        batch.positions = _D1_POS_CPU.to(self.device, non_blocking=True)
+        # out_loc: use slice indexing instead of advanced indexing (view, no kernel)
+        batch.out_loc = self.engine.page_table[table_idx, position:position+1]
+        # Store scalar indices for fast _forward path
+        batch._fast_decode_table_idx = table_idx
+        batch._fast_decode_position = position
+        batch._fast_decode_device_len = req.device_len if req.can_decode else -1
+        # prepare_metadata (fast BS=1 path already exists in fi.py)
+        self.engine.attn_backend.prepare_metadata(batch)
+        # Double-buffered plan
+        self.engine.graph_runner.prepare_plan(batch)
+        batch._plan_done = True
+        # Cache sample args (uses existing sampler cache)
+        sample_args = self.engine.sampler.prepare(batch)
+        return ForwardInput(
+            batch=batch,
+            sample_args=sample_args,
+            input_tuple=None,  # signal for fast _forward path
+            write_tuple=None,
         )
 
     def _schedule_next_batch(self) -> ForwardInput | None:
@@ -226,6 +270,17 @@ class Scheduler(SchedulerIOMixin):
 
     def _forward(self, forward_input: ForwardInput) -> ForwardOutput:
         batch, sample_args, input_mapping, output_mapping = forward_input
+        if input_mapping is None:
+            # Fast BS=1 decode path: use scalar slice indexing
+            ti = batch._fast_decode_table_idx
+            pos = batch._fast_decode_position
+            batch.input_ids = self.token_pool[ti, pos:pos+1]
+            forward_output = self.engine.forward_batch(batch, sample_args)
+            dl = batch._fast_decode_device_len
+            if dl >= 0:
+                self.token_pool[ti, dl:dl+1] = forward_output.next_tokens_gpu
+            self.decode_manager.filter_reqs(forward_input.batch.reqs)
+            return forward_output
         batch.input_ids = self.token_pool[input_mapping]
         forward_output = self.engine.forward_batch(batch, sample_args)
         self.token_pool[output_mapping] = forward_output.next_tokens_gpu
@@ -233,11 +288,24 @@ class Scheduler(SchedulerIOMixin):
         return forward_output
 
 
+## Pre-allocated pinned memory for BS=1 decode fast path
+_D1_POS_CPU = torch.empty(1, dtype=torch.int32, pin_memory=True)
+_D1_IMAP_CPU = torch.empty(1, dtype=torch.int64, pin_memory=True)
+_D1_WMAP_CPU = torch.empty(1, dtype=torch.int64, pin_memory=True)
+_D1_WLEN_CPU = torch.empty(1, dtype=torch.int64, pin_memory=True)
+
+
 def _make_positions(batch: Batch, device: torch.device) -> torch.Tensor:
-    needed_size = sum(r.extend_len for r in batch.padded_reqs)
+    padded_reqs = batch.padded_reqs
+    # Fast path for BS=1 decode (extend_len=1 for all reqs)
+    if len(padded_reqs) == 1 and padded_reqs[0].extend_len == 1:
+        _D1_POS_CPU[0] = padded_reqs[0].cached_len
+        return _D1_POS_CPU.to(device, non_blocking=True)
+
+    needed_size = sum(r.extend_len for r in padded_reqs)
     indices_host = torch.empty(needed_size, dtype=torch.int32, pin_memory=True)
     offset = 0
-    for req in batch.padded_reqs:
+    for req in padded_reqs:
         length = req.extend_len
         torch.arange(
             req.cached_len,
@@ -250,9 +318,15 @@ def _make_positions(batch: Batch, device: torch.device) -> torch.Tensor:
 
 
 def _make_input_tuple(batch: Batch, device: torch.device) -> Indice2D:
+    padded_reqs = batch.padded_reqs
+    # Fast path for BS=1 decode
+    if len(padded_reqs) == 1 and padded_reqs[0].extend_len == 1:
+        _D1_IMAP_CPU[0] = padded_reqs[0].table_idx
+        return _D1_IMAP_CPU.to(device, non_blocking=True), batch.positions.to(torch.int64)
+
     mapping_host = torch.empty(len(batch.positions), dtype=torch.int64, pin_memory=True)
     offset = 0
-    for req in batch.padded_reqs:
+    for req in padded_reqs:
         length = req.extend_len
         mapping_host[offset : offset + length].fill_(req.table_idx)
         offset += length
@@ -260,8 +334,15 @@ def _make_input_tuple(batch: Batch, device: torch.device) -> Indice2D:
 
 
 def _make_write_tuple(batch: Batch, device: torch.device) -> Indice2D:
-    mapping_list = [req.table_idx for req in batch.reqs]
+    reqs = batch.reqs
+    # Fast path for BS=1
+    if len(reqs) == 1:
+        _D1_WMAP_CPU[0] = reqs[0].table_idx
+        _D1_WLEN_CPU[0] = reqs[0].device_len if reqs[0].can_decode else -1
+        return _D1_WMAP_CPU.to(device, non_blocking=True), _D1_WLEN_CPU.to(device, non_blocking=True)
+
+    mapping_list = [req.table_idx for req in reqs]
     mapping_host = torch.tensor(mapping_list, dtype=torch.int64, pin_memory=True)
-    write_list = [(req.device_len if req.can_decode else -1) for req in batch.reqs]
+    write_list = [(req.device_len if req.can_decode else -1) for req in reqs]
     write_host = torch.tensor(write_list, dtype=torch.int64, pin_memory=True)
     return mapping_host.to(device, non_blocking=True), write_host.to(device, non_blocking=True)

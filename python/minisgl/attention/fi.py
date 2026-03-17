@@ -112,11 +112,31 @@ class FlashInferBackend(BaseAttnBackend):
         self.kv_head_local = div_even(self.config.num_kv_heads, tp_size, allow_replicate=True)
 
         self.cached_ones_cpu: torch.Tensor = torch.tensor([], dtype=torch.int32, pin_memory=True)
-        # for cuda graph
+
+        # Pre-allocated tensors for fast BS=1 decode metadata
+        CPU_KWARGS = {"device": "cpu", "dtype": torch.int32, "pin_memory": True}
+        self._decode_cu_seqlens_q_cpu = torch.arange(0, 2, **CPU_KWARGS)  # [0, 1]
+        self._decode_cu_seqlens_k_cpu = torch.zeros(2, **CPU_KWARGS)  # [0, seq_len]
+        self._decode_seq_len_cpu = torch.zeros(1, **CPU_KWARGS)
+        self._decode_ones_cpu = torch.ones(1, **CPU_KWARGS)
+        self._decode_cu_seqlens_q_gpu = self._decode_cu_seqlens_q_cpu.to(self.device)
+
+        # for cuda graph -- double-buffered for pipeline overlap
         self.capture_bs: List[int] = []
         self.max_graph_bs = 0
-        self.graph_wrappers: Dict[int, CUDAGraphBatchDecodeWithPagedKVCacheWrapper] = {}
+        # Two sets of wrappers for double-buffering (parity 0 and 1)
+        self.graph_wrappers_db: List[Dict[int, CUDAGraphBatchDecodeWithPagedKVCacheWrapper]] = [{}, {}]
+        self.capture_db: List[FICaptureData | None] = [None, None]
+        # Separate workspace buffers for parity 1 to avoid race conditions
+        # between plan() on scheduler stream and graph replay on engine stream
+        self.float_workspace_buffer_alt = torch.empty(
+            128 * 1024 * 1024, dtype=torch.uint8, device=self.device
+        )
+        self.int_workspace_buffer_alt = torch.empty_like(self.int_workspace_buffer)
+        # Keep backward compat alias
+        self.graph_wrappers = self.graph_wrappers_db[0]
         self.capture: FICaptureData | None = None
+        self._graph_parity = 0  # alternates 0/1 each decode step
         self.last_event = torch.cuda.Event()
         self.last_event.record()
 
@@ -127,9 +147,11 @@ class FlashInferBackend(BaseAttnBackend):
         from flashinfer import BatchDecodeWithPagedKVCacheWrapper
 
         metadata.initialized = True
-        # FlashInfer planning reuses a pinned host staging buffer and launches an
-        # async H2D copy. Wait here before the next plan mutates that host buffer.
-        self.last_event.synchronize()
+        # For CUDA graph decode replay, skip the event sync since the previous
+        # plan's H2D copy has had time to complete during GPU execution.
+        # Only sync for non-graph paths (prefill).
+        if not isinstance(metadata.wrapper, BatchDecodeWithPagedKVCacheWrapper):
+            self.last_event.synchronize()
         if isinstance(metadata.wrapper, BatchDecodeWithPagedKVCacheWrapper):
             metadata.wrapper.plan(
                 indptr=metadata.cu_seqlens_k_cpu,
@@ -174,7 +196,8 @@ class FlashInferBackend(BaseAttnBackend):
         return self.cached_ones_cpu[:bs]
 
     def forward(
-        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, layer_id: int, batch: Batch
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, layer_id: int, batch: Batch,
+        skip_kv_store: bool = False,
     ) -> torch.Tensor:
         def _flatten_cache(cache: torch.Tensor) -> torch.Tensor:  # treat page = 1
             return cache.view(-1, 1, cache.shape[2], cache.shape[3])
@@ -182,15 +205,40 @@ class FlashInferBackend(BaseAttnBackend):
         metadata = batch.attn_metadata
         assert isinstance(metadata, FIMetadata)
         self._initialize_metadata_once(metadata)
-        self.kvcache.store_kv(k, v, batch.out_loc, layer_id)
+        if not skip_kv_store:
+            self.kvcache.store_kv(k, v, batch.out_loc, layer_id)
         kv_cache = (self.kvcache.k_cache(layer_id), self.kvcache.v_cache(layer_id))
         kv_cache = (_flatten_cache(kv_cache[0]), _flatten_cache(kv_cache[1]))
         return metadata.wrapper.run(q=q, paged_kv_cache=kv_cache)
 
     def prepare_metadata(self, batch: Batch) -> None:
         reqs = batch.padded_reqs
-
         padded_size = len(reqs)
+
+        # Fast path for BS=1 decode (avoid tensor allocation overhead)
+        if padded_size == 1 and batch.is_decode:
+            req = reqs[0]
+            seq_len = req.device_len
+            self._decode_cu_seqlens_k_cpu[1] = seq_len
+            self._decode_seq_len_cpu[0] = seq_len
+            page_table = get_global_ctx().page_table
+            batch.attn_metadata = FIMetadata(
+                cu_seqlens_q_cpu=self._decode_cu_seqlens_q_cpu,
+                cu_seqlens_k_cpu=self._decode_cu_seqlens_k_cpu,
+                cu_seqlens_q_gpu=self._decode_cu_seqlens_q_gpu,
+                indices=page_table[req.table_idx, :seq_len],
+                last_page_len_cpu=self._decode_ones_cpu,
+                num_qo_heads=self.qo_head_local,
+                num_kv_heads=self.kv_head_local,
+                head_dim=self.config.head_dim,
+                page_size=1,
+                pos_encoding_mode="NONE",
+                seq_lens_cpu=self._decode_seq_len_cpu,
+                dtype=self.kvcache.dtype,
+                wrapper=self.decode_wrappers,
+            )
+            return
+
         seqlens_q = [req.extend_len for req in reqs]
         seqlens_k = [req.device_len for req in reqs]
         cached_lens = [req.cached_len for req in reqs]
@@ -225,12 +273,15 @@ class FlashInferBackend(BaseAttnBackend):
         )
 
     def init_capture_graph(self, max_seq_len: int, bs_list: List[int]) -> None:
-        assert self.capture is None, "Capture already initialized."
+        assert self.capture_db[0] is None, "Capture already initialized."
         max_bs = max(bs_list)
-        capture = FICaptureData.create(max_bs, max_seq_len, self.kvcache.device)
-        capture.page_table = capture.page_table.view(-1)  # use 1D as ragged indices
+        # Create two sets of capture data for double-buffering
+        for p in range(2):
+            capture = FICaptureData.create(max_bs, max_seq_len, self.kvcache.device)
+            capture.page_table = capture.page_table.view(-1)  # use 1D as ragged indices
+            self.capture_db[p] = capture
         self.max_graph_bs = max_bs
-        self.capture = capture
+        self.capture = self.capture_db[0]  # backward compat
         self.capture_bs = sorted(bs_list)
 
     @cached_property
@@ -241,31 +292,50 @@ class FlashInferBackend(BaseAttnBackend):
         GQA = self.config.num_qo_heads // self.config.num_kv_heads
         return GQA >= 4
 
-    def prepare_for_capture(self, batch: Batch) -> None:
+    def prepare_for_capture(self, batch: Batch, parity: int = 0) -> None:
         from flashinfer import CUDAGraphBatchDecodeWithPagedKVCacheWrapper
 
         bs = batch.size
-        assert bs in self.capture_bs and bs not in self.graph_wrappers and self.capture
-        capture = self.capture
-        self.graph_wrappers[bs] = CUDAGraphBatchDecodeWithPagedKVCacheWrapper(
-            self.float_workspace_buffer,
+        capture = self.capture_db[parity]
+        assert bs in self.capture_bs and capture is not None
+        # Use separate workspace buffers for each parity to avoid race conditions
+        float_ws = self.float_workspace_buffer if parity == 0 else self.float_workspace_buffer_alt
+        int_ws = self.int_workspace_buffer if parity == 0 else self.int_workspace_buffer_alt
+        wrapper = CUDAGraphBatchDecodeWithPagedKVCacheWrapper(
+            float_ws,
             kv_layout="NHD",
             use_tensor_cores=self.use_tensor_cores,
             indptr_buffer=capture.cu_seqlens_k[: bs + 1],
             indices_buffer=capture.indices,
             last_page_len_buffer=capture.one_tensor[:bs],
         )
-        self.graph_wrappers[bs]._backend = "fa2"
-        self.graph_wrappers[bs]._int_workspace_buffer = self.int_workspace_buffer
+        wrapper._backend = "fa2"
+        wrapper._int_workspace_buffer = int_ws
+        self.graph_wrappers_db[parity][bs] = wrapper
         self.prepare_metadata(batch)
         metadata = batch.attn_metadata
         assert isinstance(metadata, FIMetadata)
-        metadata.wrapper = self.graph_wrappers[bs]
+        metadata.wrapper = wrapper
         self._initialize_metadata_once(metadata)
 
     def prepare_for_replay(self, batch: Batch) -> None:
+        """Legacy single-buffer replay (used when double-buffering is not active)."""
         metadata, bs = batch.attn_metadata, batch.padded_size
         assert isinstance(metadata, FIMetadata) and not metadata.initialized
-        assert self.capture is not None and bs in self.capture_bs
-        metadata.wrapper = self.graph_wrappers[bs]
+        assert self.capture_db[0] is not None and bs in self.capture_bs
+        metadata.wrapper = self.graph_wrappers_db[0][bs]
         self._initialize_metadata_once(metadata)
+
+    def prepare_plan_double_buffered(self, batch: Batch, parity: int) -> None:
+        """Do plan() for the given parity. Called on scheduler stream to overlap with GPU."""
+        metadata, bs = batch.attn_metadata, batch.padded_size
+        assert isinstance(metadata, FIMetadata) and not metadata.initialized
+        assert self.capture_db[parity] is not None and bs in self.capture_bs
+        metadata.wrapper = self.graph_wrappers_db[parity][bs]
+        self._initialize_metadata_once(metadata)
+
+    def get_graph_parity(self) -> int:
+        return self._graph_parity
+
+    def advance_graph_parity(self) -> None:
+        self._graph_parity = 1 - self._graph_parity
