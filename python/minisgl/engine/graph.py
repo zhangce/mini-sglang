@@ -64,6 +64,9 @@ def _determine_cuda_graph_bs(
     if cuda_graph_max_bs < 1:
         return []
 
+    if cuda_graph_max_bs == 1:
+        return [1]
+
     return [1, 2, 4] + list(range(8, cuda_graph_max_bs + 1, 8))
 
 
@@ -109,6 +112,11 @@ class GraphRunner:
 
         self.attn_backend.init_capture_graph(max_seq_len=max_seq_len, bs_list=self.graph_bs_list)
 
+        # Save RNG state before graph capture to ensure deterministic sampling
+        # regardless of Triton JIT compilation cache state
+        saved_cuda_rng = torch.cuda.get_rng_state(self.device)
+        saved_cpu_rng = torch.random.get_rng_state()
+
         torch.cuda.synchronize(self.device)
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats(self.device)
@@ -145,6 +153,10 @@ class GraphRunner:
 
         free_memory = get_free_memory(self.device)
         logger.info_rank0(f"Free GPU memory after capturing CUDA graphs: {mem_GB(free_memory)}")
+
+        # Restore RNG state after graph capture to ensure deterministic sampling
+        torch.cuda.set_rng_state(saved_cuda_rng, self.device)
+        torch.random.set_rng_state(saved_cpu_rng)
 
     def can_use_cuda_graph(self, batch: Batch) -> bool:
         return batch.is_decode and batch.size <= self.max_graph_bs

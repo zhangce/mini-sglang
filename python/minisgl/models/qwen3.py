@@ -29,15 +29,51 @@ class Qwen3DecoderLayer(BaseOP):
         )
 
         self._layer_id = layer_id
+        self._hidden_size = config.hidden_size
+        self._eps = config.rms_norm_eps
 
     @nvtx_annotate("Layer_{}", layer_id_field="_layer_id")
     def forward(
         self, x: torch.Tensor, residual: torch.Tensor | None = None
     ) -> Tuple[torch.Tensor, torch.Tensor]:
+        num_tokens = x.shape[0]
+        if num_tokens == 1 and residual is not None:
+            return self._fused_forward(x, residual)
         x, residual = self.input_layernorm.forward(x, residual)
         x = self.self_attn.forward(x)
         x, residual = self.post_attention_layernorm.forward(x, residual)
         x = self.mlp.forward(x)
+        return x, residual
+
+    def _fused_forward(
+        self, x: torch.Tensor, residual: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        from minisgl.kernel.triton.fused_norm_gemv import fused_norm_gemv
+        from minisgl.kernel.triton.fused_norm_gemv_silu import fused_norm_gemv_silu
+        import torch.nn.functional as F
+
+        # Fused input_norm + QKV GEMV (K=1024, exact match)
+        qkv = fused_norm_gemv(
+            x, residual,
+            self.input_layernorm.weight,
+            self.self_attn.qkv_proj.weight,
+            eps=self._eps,
+        )
+        # Attention (QK norm + RoPE + attention)
+        o = self.self_attn.attn.forward(qkv.unsqueeze(0))
+        # O_proj - keep cuBLAS for performance
+        x = F.linear(o, self.self_attn.o_proj.weight)
+
+        # Fused post_attn_norm + gate_up GEMV + silu_mul (K=1024, exact match)
+        mlp_mid = fused_norm_gemv_silu(
+            x, residual,
+            self.post_attention_layernorm.weight,
+            self.mlp.gate_up_proj.weight,
+            eps=self._eps,
+        )
+        # Down projection - keep cuBLAS for exact match (K=3072)
+        x = F.linear(mlp_mid.unsqueeze(0), self.mlp.down_proj.weight)
+
         return x, residual
 
 
@@ -54,10 +90,23 @@ class Qwen3Model(BaseOP):
             size=config.hidden_size,
             eps=config.rms_norm_eps,
         )
+        self._hidden_size = config.hidden_size
+        self._zero_residual: torch.Tensor | None = None
 
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
         x = self.embed_tokens.forward(input_ids)
-        residual: torch.Tensor | None = None
+        num_tokens = x.shape[0]
+        if num_tokens == 1:
+            # For bs=1 decode, use pre-allocated zero residual so layer 0
+            # can also use the fused path
+            if self._zero_residual is None:
+                self._zero_residual = torch.zeros(
+                    1, self._hidden_size, dtype=x.dtype, device=x.device
+                )
+            self._zero_residual.fill_(0)
+            residual = self._zero_residual
+        else:
+            residual = None
         for layer in self.layers.op_list:
             x, residual = layer.forward(x, residual)
         return self.norm.forward(x, residual)[0]
