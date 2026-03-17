@@ -141,7 +141,9 @@ class Qwen3Model(BaseOP):
         self._num_kv_heads = attn0.num_kv_heads
         self._head_dim = attn0.head_dim
         self._cos_sin_cache = attn0.rotary._cos_sin_cache
-        self._split_sizes = [self._qo_attn_dim, self._kv_attn_dim, self._kv_attn_dim]
+        # Pre-compute split boundaries for direct slicing (faster than split)
+        self._q_end = self._qo_attn_dim
+        self._k_end = self._qo_attn_dim + self._kv_attn_dim
 
         # Per-layer weight references (avoid attribute chains in hot loop)
         self._layer_weights = []
@@ -191,21 +193,24 @@ class Qwen3Model(BaseOP):
         positions = batch.positions
         out_loc = batch.out_loc
         eps = self.layers.op_list[0]._eps
-        pdl = self._pdl
         storage_shape = kvcache._storage_shape
 
-        # Cached function references
+        # Cached function references (local vars for speed)
         rmsnorm = self._fi_rmsnorm
         fused_add_rmsnorm = self._fi_fused_add_rmsnorm
         fi_silu = self._fi_silu_and_mul
         apply_rope = self._fi_apply_rope
-        store_cache = self._store_cache
+        store_cache_fn = self._store_cache
         head_dim = self._head_dim
         num_qo = self._num_qo_heads
         num_kv = self._num_kv_heads
         qo_dim = self._qo_attn_dim
-        split_sizes = self._split_sizes
+        q_end = self._q_end
+        k_end = self._k_end
         cos_sin = self._cos_sin_cache
+        layer_weights = self._layer_weights
+        num_layers = self._num_layers
+        F_linear = F.linear
 
         # Get the right attention backend (prefill uses FA, decode uses FI)
         from minisgl.attention.base import HybridBackend
@@ -231,65 +236,75 @@ class Qwen3Model(BaseOP):
             fa_version = prefill_backend.version
             k_buffers = kvcache._k_buffer
             v_buffers = kvcache._v_buffer
+            # Pre-compute KV cache views for store_cache (avoid per-layer .view())
+            k_cache_views = [k_buffers[i].view(storage_shape) for i in range(num_layers)]
+            v_cache_views = [v_buffers[i].view(storage_shape) for i in range(num_layers)]
 
-        residual = None
+        # Layer 0: rmsnorm without residual add
+        lw = layer_weights[0]
+        x_norm = rmsnorm(x, lw[0], eps)
+        residual = x
+        qkv = F_linear(x_norm, lw[1])
+        # Direct slicing instead of split (avoids list creation)
+        q = qkv[:, :q_end]
+        k = qkv[:, q_end:k_end]
+        v = qkv[:, k_end:]
+        q_h = q.view(-1, num_qo, head_dim)
+        k_h = k.view(-1, num_kv, head_dim)
+        rmsnorm(q_h, lw[2], eps, out=q_h)
+        rmsnorm(k_h, lw[3], eps, out=k_h)
+        apply_rope(positions, q, k, head_dim, cos_sin)
+        if use_inlined_fa:
+            store_cache_fn(k_cache=k_cache_views[0], v_cache=v_cache_views[0],
+                        indices=out_loc, k=k, v=v)
+            o = fa_attn(
+                q=q_h, k_cache=k_buffers[0], v_cache=v_buffers[0],
+                page_table=fa_page_table, cache_seqlens=fa_cache_seqlens,
+                cu_seqlens_q=fa_cu_seqlens_q, cu_seqlens_k_new=fa_cu_seqlens_k,
+                max_seqlen_q=fa_max_seqlen_q, softmax_scale=fa_softmax_scale,
+                causal=True, ver=fa_version,
+            )
+        else:
+            o = prefill_backend.forward(q_h, k, v, 0, batch)
+        x = F_linear(o.view(-1, qo_dim), lw[4])
+        fused_add_rmsnorm(x, residual, lw[5], eps)
+        gate_up = F_linear(x, lw[6])
+        mlp_mid = fi_silu(gate_up)
+        x = F_linear(mlp_mid, lw[7])
 
-        for layer_id in range(self._num_layers):
-            lw = self._layer_weights[layer_id]
-
-            # 1. Input layernorm
-            if residual is None:
-                x_norm = rmsnorm(x, lw[0], eps, enable_pdl=pdl)
-                residual = x
-            else:
-                fused_add_rmsnorm(x, residual, lw[0], eps, enable_pdl=pdl)
-                x_norm = x
-
-            # 2. QKV projection
-            qkv = F.linear(x_norm, lw[1])
-
-            # 3. Split + reshape for QK norm
-            q, k, v = qkv.split(split_sizes, dim=-1)
+        # Layers 1..N-1: fused_add_rmsnorm path
+        for layer_id in range(1, num_layers):
+            lw = layer_weights[layer_id]
+            fused_add_rmsnorm(x, residual, lw[0], eps)
+            qkv = F_linear(x, lw[1])
+            q = qkv[:, :q_end]
+            k = qkv[:, q_end:k_end]
+            v = qkv[:, k_end:]
             q_h = q.view(-1, num_qo, head_dim)
             k_h = k.view(-1, num_kv, head_dim)
-
-            # 4. QK norm (inplace)
-            rmsnorm(q_h, lw[2], eps, out=q_h, enable_pdl=pdl)
-            rmsnorm(k_h, lw[3], eps, out=k_h, enable_pdl=pdl)
-
-            # 5. RoPE (inplace)
-            apply_rope(positions=positions, query=q, key=k,
-                       head_size=head_dim, cos_sin_cache=cos_sin)
-
-            # 6. KV store + attention
-            q = q.view(-1, num_qo, head_dim)
+            rmsnorm(q_h, lw[2], eps, out=q_h)
+            rmsnorm(k_h, lw[3], eps, out=k_h)
+            apply_rope(positions, q, k, head_dim, cos_sin)
             if use_inlined_fa:
-                # Fully inlined: store_cache + flash_attn_with_kvcache
-                k_cache = k_buffers[layer_id].view(storage_shape)
-                v_cache = v_buffers[layer_id].view(storage_shape)
-                store_cache(k_cache=k_cache, v_cache=v_cache,
+                store_cache_fn(k_cache=k_cache_views[layer_id], v_cache=v_cache_views[layer_id],
                             indices=out_loc, k=k, v=v)
                 o = fa_attn(
-                    q=q, k_cache=k_buffers[layer_id], v_cache=v_buffers[layer_id],
+                    q=q_h, k_cache=k_buffers[layer_id], v_cache=v_buffers[layer_id],
                     page_table=fa_page_table, cache_seqlens=fa_cache_seqlens,
                     cu_seqlens_q=fa_cu_seqlens_q, cu_seqlens_k_new=fa_cu_seqlens_k,
                     max_seqlen_q=fa_max_seqlen_q, softmax_scale=fa_softmax_scale,
                     causal=True, ver=fa_version,
                 )
             else:
-                o = prefill_backend.forward(q, k, v, layer_id, batch)
-            x = F.linear(o.view(-1, qo_dim), lw[4])
-
-            # 7. Post attention layernorm
-            fused_add_rmsnorm(x, residual, lw[5], eps, enable_pdl=pdl)
-
-            # 8. MLP: gate_up + silu + down
-            gate_up = F.linear(x, lw[6])
-            mlp_mid = fi_silu(gate_up, enable_pdl=pdl)
-            x = F.linear(mlp_mid, lw[7])
+                o = prefill_backend.forward(q_h, k, v, layer_id, batch)
+            x = F_linear(o.view(-1, qo_dim), lw[4])
+            fused_add_rmsnorm(x, residual, lw[5], eps)
+            gate_up = F_linear(x, lw[6])
+            mlp_mid = fi_silu(gate_up)
+            x = F_linear(mlp_mid, lw[7])
 
         # Final norm
-        fused_add_rmsnorm(x, residual, self.norm.weight, eps, enable_pdl=pdl)
+        fused_add_rmsnorm(x, residual, self.norm.weight, eps)
         return x
 
 
