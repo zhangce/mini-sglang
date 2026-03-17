@@ -98,7 +98,7 @@ def fused_norm_gemv_silu(
     if output is None:
         output = torch.empty(N, device=x.device, dtype=x.dtype)
 
-    BLOCK_N = 16
+    BLOCK_N = 8
     grid = ((N + BLOCK_N - 1) // BLOCK_N,)
 
     _fused_norm_gemv_silu_kernel[grid](
