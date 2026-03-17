@@ -19,6 +19,7 @@ def _fused_norm_gemv_kernel(
     K: tl.constexpr,    # hidden dimension
     eps: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    WRITE_RESIDUAL: tl.constexpr,
 ):
     pid = tl.program_id(0)
     n_offset = pid * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -36,9 +37,10 @@ def _fused_norm_gemv_kernel(
     norm_w = tl.load(norm_weight_ptr + k_range).to(tl.float32)
     normed = (new_res * rms_rcp * norm_w).to(tl.bfloat16)
 
-    # Block 0 writes updated residual
-    if pid == 0:
-        tl.store(residual_ptr + k_range, new_res.to(tl.bfloat16))
+    # Block 0 writes updated residual (skip for large N to avoid race condition)
+    if WRITE_RESIDUAL:
+        if pid == 0:
+            tl.store(residual_ptr + k_range, new_res.to(tl.bfloat16))
 
     # ============ GEMV ============
     normed_2d = tl.reshape(normed, (1, K))
@@ -62,10 +64,11 @@ def fused_norm_gemv(
     gemv_weight: torch.Tensor,
     eps: float = 1e-6,
     output: torch.Tensor | None = None,
+    write_residual: bool = True,
 ) -> torch.Tensor:
     """Fused fused_add_rmsnorm + GEMV.
 
-    Modifies residual in-place.
+    Modifies residual in-place (if write_residual=True).
     gemv_weight: [N, K] weight matrix.
     Returns: [N] output.
     """
@@ -84,5 +87,6 @@ def fused_norm_gemv(
         x_flat, res_flat, norm_weight, gemv_weight, output,
         N=N, K=K, eps=eps,
         BLOCK_N=BLOCK_N,
+        WRITE_RESIDUAL=write_residual,
     )
     return output
