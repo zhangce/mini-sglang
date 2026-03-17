@@ -110,6 +110,10 @@ class Engine:
             dummy_req=self.dummy_req,
         )
 
+        # Double-buffered events to avoid creating new Event objects each step
+        self._events = [torch.cuda.Event(), torch.cuda.Event()]
+        self._event_idx = 0
+
         # Pre-warm cuBLAS for prefill GEMM shapes and pre-compile Triton kernels
         # This runs AFTER graph capture so M=1 decode is frozen in the graph
         self._warmup_cublas_prefill(config.model_config)
@@ -266,7 +270,9 @@ class Engine:
         assert torch.cuda.current_stream() == self.stream
         with self.ctx.forward_batch(batch):
             if self.graph_runner.can_use_cuda_graph(batch):
-                logits = self.graph_runner.replay(batch)
+                logits = self.graph_runner.replay(
+                    batch, plan_already_done=getattr(batch, '_plan_done', False)
+                )
             else:
                 logits = self.model.forward()
 
@@ -275,7 +281,8 @@ class Engine:
 
         next_tokens_gpu = self.sampler.sample(logits[: batch.size], args).to(torch.int32)
         next_tokens_cpu = next_tokens_gpu.to("cpu", non_blocking=True)
-        copy_done_event = torch.cuda.Event()
+        copy_done_event = self._events[self._event_idx]
+        self._event_idx = 1 - self._event_idx
         copy_done_event.record(self.stream)
         return ForwardOutput(next_tokens_gpu, next_tokens_cpu, copy_done_event)
 

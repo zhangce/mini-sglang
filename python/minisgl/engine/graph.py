@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import gc
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Dict, List
+from typing import TYPE_CHECKING, Dict, List  # noqa: F811
 
 import torch
 from minisgl.core import Batch, Req, get_global_ctx
@@ -23,6 +23,9 @@ class GraphCaptureBuffer:
     out_loc: torch.Tensor
     positions: torch.Tensor
     logits: torch.Tensor
+    # Sampling buffers for captured sampling graph
+    temperatures: torch.Tensor
+    next_tokens: torch.Tensor
 
     @classmethod
     def init(cls, bs: int, vocab_size: int, device: torch.device) -> GraphCaptureBuffer:
@@ -31,6 +34,8 @@ class GraphCaptureBuffer:
             out_loc=torch.zeros(bs, dtype=torch.int32, device=device),
             positions=torch.zeros(bs, dtype=torch.int32, device=device),
             logits=torch.empty(bs, vocab_size, dtype=torch.float32, device=device),
+            temperatures=torch.ones(bs, dtype=torch.float32, device=device),
+            next_tokens=torch.zeros(bs, dtype=torch.int32, device=device),
         )
 
     def set_batch(self, batch: Batch) -> None:
@@ -106,7 +111,9 @@ class GraphRunner:
         self._capture_graphs(max_seq_len, vocab_size, model)
 
     def _capture_graphs(self, max_seq_len: int, vocab_size: int, model: BaseLLMModel):
-        self.graph_map: Dict[int, torch.cuda.CUDAGraph] = {}
+        # Double-buffered: two graph maps for parity 0 and 1
+        self.graph_maps: List[Dict[int, torch.cuda.CUDAGraph]] = [{}, {}]
+        self.graph_map = self.graph_maps[0]  # backward compat
         if self.max_graph_bs == 0:
             return logger.info_rank0("CUDA graph is disabled.")
 
@@ -138,24 +145,29 @@ class GraphRunner:
             free_memory = get_free_memory(self.device)
             pbar.desc = f"Capturing graphs: bs = {bs:<3} | avail_mem = {mem_GB(free_memory)}"
             pbar.refresh()
-            graph = torch.cuda.CUDAGraph()
-            batch = Batch(reqs=[self.dummy_req] * bs, phase="decode")
-            batch.padded_reqs = batch.reqs
-            self.attn_backend.prepare_for_capture(batch)
-            self.buffer.set_batch(batch)
-            with get_global_ctx().forward_batch(batch):
-                self.buffer.logits[:bs] = model.forward()
-                with torch.cuda.graph(graph, pool=pool, stream=self.stream):
+            # Capture two graphs per BS for double-buffering
+            for parity in range(2):
+                batch = Batch(reqs=[self.dummy_req] * bs, phase="decode")
+                batch.padded_reqs = batch.reqs
+                self.attn_backend.prepare_for_capture(batch, parity=parity)
+                self.buffer.set_batch(batch)
+                graph = torch.cuda.CUDAGraph()
+                with get_global_ctx().forward_batch(batch):
                     self.buffer.logits[:bs] = model.forward()
-            if pool is None:
-                pool = graph.pool()  # reuse cuda graph handle to reduce memory
-            self.graph_map[bs] = graph
+                    with torch.cuda.graph(graph, pool=pool, stream=self.stream):
+                        self.buffer.logits[:bs] = model.forward()
+                if pool is None:
+                    pool = graph.pool()  # reuse cuda graph handle to reduce memory
+                self.graph_maps[parity][bs] = graph
+
+        self.sampling_graphs: Dict[int, torch.cuda.CUDAGraph] = {}
 
         # Warmup graph replays to pre-warm GPU caches
-        for bs in self.graph_bs_list:
-            if bs in self.graph_map:
-                for _ in range(5):
-                    self.graph_map[bs].replay()
+        for parity in range(2):
+            for bs in self.graph_bs_list:
+                if bs in self.graph_maps[parity]:
+                    for _ in range(5):
+                        self.graph_maps[parity][bs].replay()
         torch.cuda.synchronize(self.device)
 
         free_memory = get_free_memory(self.device)
@@ -168,12 +180,22 @@ class GraphRunner:
     def can_use_cuda_graph(self, batch: Batch) -> bool:
         return batch.is_decode and batch.size <= self.max_graph_bs
 
-    def replay(self, batch: Batch) -> torch.Tensor:
+    def prepare_plan(self, batch: Batch) -> None:
+        """Call plan() on the scheduler stream before engine forward.
+        Uses double-buffered wrappers to avoid race conditions."""
+        parity = self.attn_backend.get_graph_parity()
+        self.attn_backend.prepare_plan_double_buffered(batch, parity)
+
+    def replay(self, batch: Batch, plan_already_done: bool = False) -> torch.Tensor:
+        """Replay the CUDA graph."""
         assert self.can_use_cuda_graph(batch)
         self.buffer.copy_from(batch)
-        g = self.graph_map[batch.padded_size]
-        self.attn_backend.prepare_for_replay(batch)
+        parity = self.attn_backend.get_graph_parity()
+        if not plan_already_done:
+            self.attn_backend.prepare_plan_double_buffered(batch, parity)
+        g = self.graph_maps[parity][batch.padded_size]
         g.replay()
+        self.attn_backend.advance_graph_parity()
         return self.buffer.logits[: batch.size]
 
     def pad_batch(self, batch: Batch) -> None:
@@ -186,5 +208,5 @@ class GraphRunner:
 
     # NOTE: This must be called before freeing NCCL resources to prevent program hang
     def destroy_cuda_graphs(self) -> None:
-        del self.graph_map
+        del self.graph_maps
         gc.collect()

@@ -58,8 +58,17 @@ class HybridBackend(BaseAttnBackend):
     def init_capture_graph(self, max_seq_len: int, bs_list: List[int]) -> None:
         self.decode_backend.init_capture_graph(max_seq_len, bs_list)
 
-    def prepare_for_capture(self, batch: Batch) -> None:
-        self.decode_backend.prepare_for_capture(batch)
+    def prepare_for_capture(self, batch: Batch, parity: int = 0) -> None:
+        self.decode_backend.prepare_for_capture(batch, parity=parity)
 
     def prepare_for_replay(self, batch: Batch) -> None:
         self.decode_backend.prepare_for_replay(batch)
+
+    def prepare_plan_double_buffered(self, batch: Batch, parity: int) -> None:
+        self.decode_backend.prepare_plan_double_buffered(batch, parity)
+
+    def get_graph_parity(self) -> int:
+        return self.decode_backend.get_graph_parity()
+
+    def advance_graph_parity(self) -> None:
+        self.decode_backend.advance_graph_parity()

@@ -21,28 +21,45 @@ def make_device_tensor(data: List, dtype: torch.dtype, device: torch.device) -> 
     return torch.tensor(data, dtype=dtype, pin_memory=True).to(device, non_blocking=True)
 
 
+_fi_softmax = None
+_fi_sample = None
+_fi_topk_sample = None
+_fi_topp_sample = None
+_fi_topkp_sample = None
+_USE_PDL = None
+
+
+def _init_sampling():
+    global _fi_softmax, _fi_sample, _fi_topk_sample, _fi_topp_sample, _fi_topkp_sample, _USE_PDL
+    if _fi_softmax is not None:
+        return
+    import flashinfer.sampling as _fi_sampling
+    _fi_softmax = _fi_sampling.softmax
+    _fi_sample = _fi_sampling.sampling_from_probs
+    _fi_topk_sample = _fi_sampling.top_k_sampling_from_probs
+    _fi_topp_sample = _fi_sampling.top_p_sampling_from_probs
+    _fi_topkp_sample = _fi_sampling.top_k_top_p_sampling_from_probs
+    _USE_PDL = is_sm90_supported()
+
+
 def sample_impl(
     logits: torch.Tensor,
     temperatures: torch.Tensor,
     top_k: torch.Tensor | int | None,
     top_p: torch.Tensor | float | None,
 ) -> torch.Tensor:
-    import flashinfer.sampling as sampling
-
-    probs = sampling.softmax(logits, temperatures, enable_pdl=is_sm90_supported())
+    _init_sampling()
+    probs = _fi_softmax(logits, temperatures, enable_pdl=_USE_PDL)
     if top_k is None and top_p is None:
-        return sampling.sampling_from_probs(probs)
+        return _fi_sample(probs)
 
     if top_p is None:
-        assert top_k is not None
-        return sampling.top_k_sampling_from_probs(probs, top_k)
+        return _fi_topk_sample(probs, top_k)
 
     if top_k is None:
-        assert top_p is not None
-        return sampling.top_p_sampling_from_probs(probs, top_p)
+        return _fi_topp_sample(probs, top_p)
 
-    assert top_k is not None and top_p is not None
-    return sampling.top_k_top_p_sampling_from_probs(probs, top_k, top_p)
+    return _fi_topkp_sample(probs, top_k, top_p)
 
 
 @dataclass
@@ -79,9 +96,7 @@ class Sampler:
         self._cached_args = args
         return args
 
-    @nvtx_annotate("Sampler")
     def sample(self, logits: torch.Tensor, args: BatchSamplingArgs) -> torch.Tensor:
-        with torch.cuda.nvtx.range("Sampler"):
-            if args.temperatures is None:  # greedy sampling
-                return torch.argmax(logits, dim=-1)
-            return sample_impl(logits.float(), args.temperatures, args.top_k, args.top_p)
+        if args.temperatures is None:  # greedy sampling
+            return torch.argmax(logits, dim=-1)
+        return sample_impl(logits.float(), args.temperatures, args.top_k, args.top_p)

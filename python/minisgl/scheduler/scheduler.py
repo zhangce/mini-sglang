@@ -211,6 +211,12 @@ class Scheduler(SchedulerIOMixin):
         write_mapping = _make_write_tuple(batch, self.device)
         batch.out_loc = self.engine.page_table[input_mapping]
         self.engine.attn_backend.prepare_metadata(batch)
+        # Double-buffered plan: do plan() on scheduler stream for decode
+        # to overlap with previous step's GPU graph execution.
+        # Uses separate workspace buffers per parity to avoid race conditions.
+        if self.engine.graph_runner.can_use_cuda_graph(batch):
+            self.engine.graph_runner.prepare_plan(batch)
+            batch._plan_done = True
         return ForwardInput(
             batch=batch,
             sample_args=self.engine.sampler.prepare(batch),
