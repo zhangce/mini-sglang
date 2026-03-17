@@ -164,7 +164,7 @@ class Engine:
                     x_h = torch.randn(M, qkv_w.shape[1], device=self.device, dtype=self.dtype)
                     x_a = torch.randn(M, o_w.shape[1], device=self.device, dtype=self.dtype)
                     x_i = torch.randn(M, down_w.shape[1], device=self.device, dtype=self.dtype)
-                    for _ in range(3):
+                    for _ in range(5):
                         F.linear(x_h, qkv_w)
                         F.linear(x_a, o_w)
                         F.linear(x_h, gateup_w)
@@ -178,7 +178,7 @@ class Engine:
                 if lm_w is not None:
                     for M in warmup_ms:
                         x = torch.randn(M, model_config.hidden_size, device=self.device, dtype=self.dtype)
-                        for _ in range(3):
+                        for _ in range(5):
                             F.linear(x, lm_w)
                         del x
 

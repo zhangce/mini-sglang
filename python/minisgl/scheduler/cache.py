@@ -40,6 +40,19 @@ class CacheManager:
         self.prefix_cache.lock_handle(handle, unlock=True)
 
     def allocate_paged(self, reqs: List[Req]) -> None:
+        # Fast path for BS=1 decode with page_size=1: single page allocation
+        if len(reqs) == 1 and self.page_size == 1:
+            req = reqs[0]
+            needed = req.device_len - req.cached_len
+            if needed == 1:
+                # Allocate exactly 1 page directly (avoids tensor creation overhead)
+                page_token = self.free_slots[0:1]
+                self.free_slots = self.free_slots[1:]
+                self.page_table[req.table_idx, req.cached_len] = page_token[0]
+                return
+            elif needed == 0:
+                return
+
         needed_pages = 0
         allocation_info: List[Tuple[int, int, int]] = []
         for req in reqs:

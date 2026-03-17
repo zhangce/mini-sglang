@@ -204,6 +204,9 @@ class Scheduler(SchedulerIOMixin):
         self.cache_manager.cache_req(req, finished=True)
 
     def _prepare_batch(self, batch: Batch) -> ForwardInput:
+        # Ultra-fast path for BS=1 decode: avoid H2D copies and advanced indexing
+        if batch.is_decode and batch.size == 1 and self.engine.graph_runner.can_use_cuda_graph(batch):
+            return self._prepare_batch_fast_decode(batch)
         self.engine.graph_runner.pad_batch(batch)
         self.cache_manager.allocate_paged(batch.reqs)
         batch.positions = _make_positions(batch, self.device)
@@ -224,6 +227,39 @@ class Scheduler(SchedulerIOMixin):
             write_tuple=write_mapping,
         )
 
+    def _prepare_batch_fast_decode(self, batch: Batch) -> ForwardInput:
+        """Ultra-fast BS=1 decode path: scalar indexing, no H2D copies for indices."""
+        req = batch.reqs[0]
+        # pad_batch: for BS=1 with cuda_graph_bs=[1], already padded
+        self.engine.graph_runner.pad_batch(batch)
+        # allocate: single page
+        self.cache_manager.allocate_paged(batch.reqs)
+        # Use scalar Python ints for direct indexing (no GPU tensor creation)
+        table_idx = req.table_idx
+        position = req.cached_len
+        # positions: still need GPU tensor for copy_from in graph buffer
+        _D1_POS_CPU[0] = position
+        batch.positions = _D1_POS_CPU.to(self.device, non_blocking=True)
+        # out_loc: use slice indexing instead of advanced indexing (view, no kernel)
+        batch.out_loc = self.engine.page_table[table_idx, position:position+1]
+        # Store scalar indices for fast _forward path
+        batch._fast_decode_table_idx = table_idx
+        batch._fast_decode_position = position
+        batch._fast_decode_device_len = req.device_len if req.can_decode else -1
+        # prepare_metadata (fast BS=1 path already exists in fi.py)
+        self.engine.attn_backend.prepare_metadata(batch)
+        # Double-buffered plan
+        self.engine.graph_runner.prepare_plan(batch)
+        batch._plan_done = True
+        # Cache sample args (uses existing sampler cache)
+        sample_args = self.engine.sampler.prepare(batch)
+        return ForwardInput(
+            batch=batch,
+            sample_args=sample_args,
+            input_tuple=None,  # signal for fast _forward path
+            write_tuple=None,
+        )
+
     def _schedule_next_batch(self) -> ForwardInput | None:
         # TODO: support other policies: e.g. DECODE first
         batch = (
@@ -234,6 +270,17 @@ class Scheduler(SchedulerIOMixin):
 
     def _forward(self, forward_input: ForwardInput) -> ForwardOutput:
         batch, sample_args, input_mapping, output_mapping = forward_input
+        if input_mapping is None:
+            # Fast BS=1 decode path: use scalar slice indexing
+            ti = batch._fast_decode_table_idx
+            pos = batch._fast_decode_position
+            batch.input_ids = self.token_pool[ti, pos:pos+1]
+            forward_output = self.engine.forward_batch(batch, sample_args)
+            dl = batch._fast_decode_device_len
+            if dl >= 0:
+                self.token_pool[ti, dl:dl+1] = forward_output.next_tokens_gpu
+            self.decode_manager.filter_reqs(forward_input.batch.reqs)
+            return forward_output
         batch.input_ids = self.token_pool[input_mapping]
         forward_output = self.engine.forward_batch(batch, sample_args)
         self.token_pool[output_mapping] = forward_output.next_tokens_gpu

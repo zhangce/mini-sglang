@@ -32,6 +32,12 @@ class Qwen3DecoderLayer(BaseOP):
         self._hidden_size = config.hidden_size
         self._eps = config.rms_norm_eps
 
+        # Pre-import fused kernels to avoid Python import overhead per call
+        from minisgl.kernel.triton.fused_norm_gemv import fused_norm_gemv
+        from minisgl.kernel.triton.fused_norm_gemv_silu import fused_norm_gemv_silu
+        self._fused_norm_gemv = fused_norm_gemv
+        self._fused_norm_gemv_silu = fused_norm_gemv_silu
+
     @nvtx_annotate("Layer_{}", layer_id_field="_layer_id")
     def forward(
         self, x: torch.Tensor, residual: torch.Tensor | None = None
@@ -57,14 +63,12 @@ class Qwen3DecoderLayer(BaseOP):
     def _fused_forward(
         self, x: torch.Tensor, residual: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        from minisgl.kernel.triton.fused_norm_gemv import fused_norm_gemv
-        from minisgl.kernel.triton.fused_norm_gemv_silu import fused_norm_gemv_silu
         # Lazily init transposed weights on first call
         if not hasattr(self, '_o_proj_wt'):
             self._init_transposed_weights()
 
         # Fused input_norm + QKV GEMV (K=1024, exact match)
-        qkv = fused_norm_gemv(
+        qkv = self._fused_norm_gemv(
             x, residual,
             self.input_layernorm.weight,
             self.self_attn.qkv_proj.weight,
@@ -76,7 +80,7 @@ class Qwen3DecoderLayer(BaseOP):
         x = torch.mm(o, self._o_proj_wt)
 
         # Fused post_attn_norm + gate_up GEMV + silu_mul (K=1024, exact match)
-        mlp_mid = fused_norm_gemv_silu(
+        mlp_mid = self._fused_norm_gemv_silu(
             x, residual,
             self.post_attention_layernorm.weight,
             self.mlp.gate_up_proj.weight,
